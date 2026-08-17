@@ -29,6 +29,30 @@ Expert guide to Laravel jobs and queues — development, debugging, testing, and
 - Profiling slow jobs, optimizing serialization, and scaling horizontally
 - Operating Horizon and Supervisor workers in production
 
+### [`laravel-docker-sentry-setup`](./laravel-docker-sentry-setup/SKILL.md)
+
+Wires Sentry error tracking through a Laravel + Vite + Docker multi-stage build and GitHub Actions CI/CD pipeline — the build-time vs. runtime config split, the parts of it, and the common automated-review findings.
+
+| Component | Detail |
+|---|---|
+| Backend SDK | `sentry/sentry-laravel` config, exception handler wiring, env-gating for local/testing, user context |
+| Frontend SDK | `@sentry/browser` init, defensive sample-rate parsing, `@sentry/vite-plugin` sourcemap upload |
+| Docker | Multi-stage `ARG`/`ENV` vs. BuildKit `--mount=type=secret` for the auth token |
+| GitHub Actions | `build-args` vs. `secrets` wiring, repo Secrets vs. Variables, Dependabot scoping |
+| Production runtime | `env_file` vars, `restart` vs. `--force-recreate`, release tagging |
+| Reference examples | Full working Dockerfile, GitHub Actions workflow, and doc/`.env.example` Sentry blocks |
+
+**Covers the full lifecycle:**
+
+- Installing and gating the backend SDK so local/testing environments never send events
+- Attaching authenticated user context to Sentry scope with correct Larastan/PHPStan type narrowing
+- Initializing the frontend SDK with sample rates that fall back correctly on blank env values
+- Uploading sourcemaps at build time and deleting them afterward so they aren't served publicly
+- Distinguishing which Sentry config needs a Docker `ARG`/`ENV` vs. a BuildKit secret
+- Wiring GitHub Actions build-args and secrets, and deciding what Dependabot actually needs
+- Recreating (not restarting) containers so runtime env changes actually take effect
+- Anticipating and verifying the automated PR review findings this setup tends to draw
+
 ## Installation
 
 ### Via skills CLI (recommended)
@@ -83,15 +107,22 @@ Claude will follow the skill instructions and walk you through the correct appro
 
 ```
 laravel-skills/
-└── laravel-queues/
-    ├── SKILL.md                  # Skill instructions and reference index
+├── laravel-queues/
+│   ├── SKILL.md                  # Skill instructions and reference index
+│   └── references/
+│       ├── fundamentals.md       # Job classes, dispatch, connections, workers
+│       ├── failure-handling.md   # Retries, dead letters, alerting, recovery
+│       ├── batching.md           # Bus::batch internals and partial failures
+│       ├── rate-limiting.md      # API throttling, circuit breakers, token buckets
+│       ├── middleware.md          # DB transactions, locking, domain middleware
+│       └── performance.md        # Profiling, serialization, scaling, optimization
+└── laravel-docker-sentry-setup/
+    ├── SKILL.md                              # Skill instructions and step-by-step guide
     └── references/
-        ├── fundamentals.md       # Job classes, dispatch, connections, workers
-        ├── failure-handling.md   # Retries, dead letters, alerting, recovery
-        ├── batching.md           # Bus::batch internals and partial failures
-        ├── rate-limiting.md      # API throttling, circuit breakers, token buckets
-        ├── middleware.md          # DB transactions, locking, domain middleware
-        └── performance.md        # Profiling, serialization, scaling, optimization
+        ├── example-dockerfile                # Complete multi-stage Dockerfile with Sentry wired in
+        ├── example-docker-build-workflow.yml  # Complete GitHub Actions build-and-push workflow
+        ├── environment-variables-sentry-section.md  # Paste-ready docs table entry
+        └── env-example-sentry-block.md        # Paste-ready .env.example / .env.production.example blocks
 ```
 
 ## Releases

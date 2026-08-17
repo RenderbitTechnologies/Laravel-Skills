@@ -1,0 +1,157 @@
+# Example: multi-stage production Dockerfile with Sentry wired in
+#
+# Taken from a real Laravel 12 / PHP 8.4 deployment. Full file included (not
+# just the Sentry-relevant lines) so the stage ordering, caching, and
+# copy-from-stage patterns around the Sentry bits are visible in context.
+# Adapt paths, base images, and PHP extensions to the target project — the
+# parts to reuse near-verbatim are the `# syntax` line, the node-build stage's
+# ARG/ENV block, and the `--mount=type=secret` RUN step.
+
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Production Dockerfile for Laravel Application
+# Multi-stage build optimized for production deployments
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1: Composer Dependencies
+# -----------------------------------------------------------------------------
+FROM composer:2 AS composer-deps
+
+WORKDIR /app
+
+# Copy composer files first for better layer caching
+COPY composer.json composer.lock ./
+
+# Install production dependencies only
+RUN composer install \
+    --no-dev \
+    --no-scripts \
+    --no-autoloader \
+    --prefer-dist \
+    --ignore-platform-reqs
+
+# -----------------------------------------------------------------------------
+# Stage 2: Node.js Assets Build
+# -----------------------------------------------------------------------------
+FROM node:24-alpine AS node-build
+
+# Expose Sentry Build Arguments (non-sensitive: the DSN ships to browsers anyway,
+# org/project are plain identifiers). SENTRY_AUTH_TOKEN is deliberately NOT an
+# ARG/ENV here - it's mounted as a BuildKit secret below so it never persists in
+# image layer history/metadata or the exported build cache.
+ARG VITE_SENTRY_DSN_PUBLIC
+ARG VITE_SENTRY_TRACES_SAMPLE_RATE
+ARG VITE_SENTRY_REPLAYS_SESSION_SAMPLE_RATE
+ARG VITE_SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE
+ARG SENTRY_ORG
+ARG SENTRY_PROJECT
+
+# Inject them as Environment Variables
+ENV VITE_SENTRY_DSN_PUBLIC=$VITE_SENTRY_DSN_PUBLIC
+ENV VITE_SENTRY_TRACES_SAMPLE_RATE=$VITE_SENTRY_TRACES_SAMPLE_RATE
+ENV VITE_SENTRY_REPLAYS_SESSION_SAMPLE_RATE=$VITE_SENTRY_REPLAYS_SESSION_SAMPLE_RATE
+ENV VITE_SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE=$VITE_SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE
+ENV SENTRY_ORG=$SENTRY_ORG
+ENV SENTRY_PROJECT=$SENTRY_PROJECT
+
+WORKDIR /app
+
+# Copy package files for dependency installation
+COPY package.json package-lock.json ./
+
+# Install dependencies
+RUN npm ci
+
+# Copy source files needed for build
+COPY vite.config.js ./
+COPY resources/ ./resources/
+COPY public/ ./public/
+
+# Copy vendor pagination views so Tailwind's @source directive can scan them.
+# (Project-specific example of a "why is this COPY here" comment worth keeping
+# in your own Dockerfile if you hit an analogous purge-by-content-scan issue.)
+COPY --from=composer-deps /app/vendor/laravel/framework/src/Illuminate/Pagination/resources/views/ \
+    ./vendor/laravel/framework/src/Illuminate/Pagination/resources/views/
+
+# Build frontend assets
+# SENTRY_AUTH_TOKEN is read from a BuildKit secret mount, not an ARG/ENV, so it
+# never appears in `docker history`, image metadata, or the exported layer cache.
+RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN \
+    sh -c 'SENTRY_AUTH_TOKEN="$(cat /run/secrets/SENTRY_AUTH_TOKEN 2>/dev/null || true)" npm run build'
+
+# -----------------------------------------------------------------------------
+# Stage 3: Final Production Image
+# -----------------------------------------------------------------------------
+FROM php:8.4-fpm-alpine AS production
+
+# Install system dependencies
+RUN apk add --no-cache \
+    curl \
+    libpng-dev \
+    libjpeg-turbo-dev \
+    libwebp-dev \
+    freetype-dev \
+    libzip-dev \
+    zip \
+    unzip \
+    oniguruma-dev \
+    libxml2-dev \
+    icu-dev \
+    linux-headers \
+    $PHPIZE_DEPS
+
+# Install PHP extensions
+RUN docker-php-ext-configure gd --with-freetype --with-jpeg --with-webp \
+    && docker-php-ext-install -j$(nproc) \
+    pdo_mysql \
+    mysqli \
+    gd \
+    zip \
+    bcmath \
+    opcache \
+    intl \
+    pcntl \
+    exif
+
+# Install Redis extension
+RUN pecl install redis \
+    && docker-php-ext-enable redis
+
+# Clean up
+RUN apk del $PHPIZE_DEPS linux-headers \
+    && rm -rf /var/cache/apk/* /tmp/*
+
+# Create application user
+RUN addgroup -g 1000 -S www \
+    && adduser -u 1000 -S www -G www
+
+WORKDIR /var/www/html
+
+# Copy composer from official image
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+# Copy composer dependencies from build stage
+COPY --from=composer-deps /app/vendor ./vendor
+
+# Copy application source code
+COPY --chown=www:www . .
+
+# Copy built assets from node stage
+COPY --from=node-build /app/public/build ./public-staging/build
+
+# Clear any cached service provider files that may contain dev-only references
+RUN rm -f bootstrap/cache/*.php
+
+# Generate optimized autoloader and run package discovery
+RUN composer dump-autoload --optimize --classmap-authoritative \
+    && php artisan package:discover --ansi
+
+# Set correct permissions for Laravel directories
+RUN chown -R www:www /var/www/html \
+    && chmod -R 755 storage bootstrap/cache \
+    && chmod -R 775 storage/logs storage/framework
+
+EXPOSE 9000
+
+CMD ["php-fpm"]
